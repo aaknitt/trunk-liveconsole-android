@@ -25,6 +25,7 @@ class PlaybackService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.aaknitt.liveconsole.STOP"
+        const val EXTRA_NAME = "name"
         private const val CHANNEL = "playback"
         private const val NOTIFICATION = 1
     }
@@ -41,12 +42,12 @@ class PlaybackService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        start()
+        start(intent?.getStringExtra(EXTRA_NAME) ?: "Live console")
         return START_NOT_STICKY
     }
 
-    private fun start() {
-        if (session != null) return
+    private fun start(name: String) {
+        release() // started again for another instance: begin afresh under its name
 
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
@@ -73,7 +74,7 @@ class PlaybackService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val server = PendingIntent.getActivity(
-            this, 1, Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_SETUP, true),
+            this, 1, Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_LIST, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val stop = PendingIntent.getService(
@@ -82,14 +83,14 @@ class PlaybackService : Service() {
         )
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
-            .setContentTitle("Live console")
-            .setContentText("Listening")
+            .setContentTitle(name)
+            .setContentText("Live console")
             .setContentIntent(open)
             .setOngoing(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .addAction(
                 Notification.Action.Builder(
-                    Icon.createWithResource(this, android.R.drawable.ic_menu_preferences), "Server", server,
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_preferences), "Instances", server,
                 ).build(),
             )
             .addAction(
@@ -124,11 +125,17 @@ class PlaybackService : Service() {
         stopSelf()
     }
 
-    override fun onDestroy() {
+    private fun release() {
         session?.release()
         session = null
         cpu?.takeIf { it.isHeld }?.release()
+        cpu = null
         wifi?.takeIf { it.isHeld }?.release()
+        wifi = null
+    }
+
+    override fun onDestroy() {
+        release()
         super.onDestroy()
     }
 }
