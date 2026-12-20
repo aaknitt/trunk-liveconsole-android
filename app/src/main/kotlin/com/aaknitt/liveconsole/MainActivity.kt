@@ -19,7 +19,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
+import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -31,6 +35,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import android.util.Base64
 
 /**
  * The whole app: a page to enter the recorder's address once, then the Live console in a WebView.
@@ -40,6 +46,8 @@ class MainActivity : Activity() {
 
     companion object {
         const val EXTRA_SETUP = "setup"
+        private const val REQUEST_PICK = 10
+        private const val REQUEST_SAVE = 11
         private const val PREFS = "liveconsole"
         private const val KEY_URL = "url"
         private const val BG = 0xFF0D1117.toInt()
@@ -52,6 +60,8 @@ class MainActivity : Activity() {
     }
 
     private var web: WebView? = null
+    private var chooser: ValueCallback<Array<Uri>>? = null
+    private var pendingSave: ByteArray? = null
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -181,7 +191,39 @@ class MainActivity : Activity() {
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                // <input type="file">: the console's "Import layout".
+                override fun onShowFileChooser(
+                    v: WebView,
+                    callback: ValueCallback<Array<Uri>>,
+                    params: FileChooserParams,
+                ): Boolean {
+                    chooser?.onReceiveValue(null)
+                    chooser = callback
+                    return try {
+                        startActivityForResult(params.createIntent(), REQUEST_PICK)
+                        true
+                    } catch (e: Exception) {
+                        chooser = null
+                        callback.onReceiveValue(null)
+                        false
+                    }
+                }
+            }
+            // Saving a file: the console's "Export layout" is a blob: link, which the platform
+            // can't download itself, so the page reads it back to us and the user picks where.
+            addJavascriptInterface(Saver(), "LiveConsoleApp")
+            setDownloadListener(DownloadListener { dl, _, disposition, mime, _ ->
+                val name = if (dl.startsWith("blob:") && mime.contains("json")) "liveconsole-layout.json"
+                else URLUtil.guessFileName(dl, disposition, mime)
+                if (dl.startsWith("blob:")) {
+                    val js = "(async()=>{const b=await (await fetch(${quote(dl)})).blob();" +
+                        "const r=new FileReader();" +
+                        "r.onload=()=>LiveConsoleApp.save(${quote(name)},${quote(mime)},r.result);" +
+                        "r.readAsDataURL(b)})()"
+                    evaluateJavascript(js, null)
+                }
+            })
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                     if (r.url.host == host) return false
@@ -202,6 +244,48 @@ class MainActivity : Activity() {
         }
         web = view
         setContentView(inset(view))
+    }
+
+    private fun quote(s: String) = "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    /** Called from the page with a file it wants saved (as a data: URL). */
+    private inner class Saver {
+        @JavascriptInterface
+        fun save(name: String, mime: String, dataUrl: String) {
+            val bytes = Base64.decode(dataUrl.substringAfter("base64,"), Base64.DEFAULT)
+            runOnUiThread {
+                pendingSave = bytes
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType(mime.ifEmpty { "application/octet-stream" })
+                    .putExtra(Intent.EXTRA_TITLE, name)
+                startActivityForResult(intent, REQUEST_SAVE)
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        when (requestCode) {
+            REQUEST_PICK -> {
+                chooser?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+                chooser = null
+            }
+            REQUEST_SAVE -> {
+                val bytes = pendingSave
+                val uri = data?.data
+                pendingSave = null
+                if (resultCode == RESULT_OK && uri != null && bytes != null) {
+                    try {
+                        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "Couldn't save: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            else -> super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     private fun destroyWeb() {
